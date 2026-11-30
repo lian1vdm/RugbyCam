@@ -55,6 +55,13 @@ struct SettingsView: View {
             Toggle("Save recordings to Photos", isOn: $model.settings.saveToPhotos)
             Toggle("Stabilise the picture", isOn: $model.settings.stabilisation)
                 .disabled(model.isRecording)
+            Toggle("Carry on recording after an interruption", isOn: $model.settings.autoResume)
+            Toggle("Club name in the corner of the video", isOn: $model.settings.watermarkEnabled)
+            if model.settings.watermarkEnabled {
+                TextField("Club name", text: $model.settings.watermarkText)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+            }
             Toggle("Also record a wide backup (0.5x lens)", isOn: $model.settings.backupRecording)
                 .disabled(model.isRecording)
             if model.settings.backupRecording, let text = model.backupText {
@@ -65,7 +72,7 @@ struct SettingsView: View {
         } header: {
             Text("Recording")
         } footer: {
-            Text("\(model.cameraInfo.deviceName)  \(model.freeSpaceText). 4K 60 uses roughly 0.4 GB per minute. With Photos off, recordings stay in the Files app under RugbyCam > Recordings. The wide backup is a second video that is never zoomed (about 75 MB per minute), for moments the tracking missed. With two cameras the phone may allow less quality for the main video, it gets warmer, and the 0.5x lens is used for the backup instead of the main video. When the phone gets hot, the backup stops first.")
+            Text("\(model.cameraInfo.deviceName)  \(model.freeSpaceText). 4K 60 uses roughly 0.4 GB per minute. With Photos off, recordings stay in the Files app under RugbyCam > Recordings. The wide backup is a second video that is never zoomed (about 75 MB per minute), for moments the tracking missed. With two cameras the phone may allow less quality for the main video, it gets warmer, and the 0.5x lens is used for the backup instead of the main video. When the phone gets hot, the backup stops first. If the camera stops or the app is left, the recording so far is saved and, with \"Carry on recording\" on, a new file starts by itself.")
         }
     }
 
