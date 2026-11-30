@@ -20,6 +20,7 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
             guard settings != oldValue else { return }
             settings.save()
             settingsChanged(from: oldValue)
+            refreshWatermark()
         }
     }
     @Published var streamKey = Keychain.get(AppModel.streamKeyAccount) {
@@ -30,6 +31,7 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
     @Published var cameraInfo = CameraInfo() {
         didSet {
             refreshScoreOverlay()
+            refreshWatermark()
         }
     }
     @Published var cameraProblem: String?
@@ -78,6 +80,7 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
     private var autoZoomResume: DispatchWorkItem?
     private var remoteFramingCache: (id: String, ball: NBox?, result: PictureFraming)?
     private let scoreOverlay = ScoreOverlay()
+    private let watermarkOverlay = WatermarkOverlay()
     private let remote = RemoteServer()
     private var remoteSeenWork: DispatchWorkItem?
     private lazy var recorder = Recorder(queue: camera.captureQueue)
@@ -88,6 +91,14 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
     private var started = false
     private var settingsOpen = false
     private var clock: Timer?
+    // Carrying on after an interruption.
+    private var lastFrameUptime = ProcessInfo.processInfo.systemUptime   // capture queue only
+    private var resumeWhenFramesReturn = false                          // capture queue only
+    private var resumeWanted = false
+    private var resumeDeadline = Date.distantPast
+    private var resumeAfterForeground = false
+    private var stallHandled = false
+    private var lowSpaceWarned = false
     private var noticeWork: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
 
@@ -159,7 +170,7 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
             self?.enteredBackground()
         })
         observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.resumeCamera()
+            self?.cameToForeground()
         })
         observers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.updateHeat()
@@ -448,6 +459,8 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
     // MARK: - Recording
 
     func toggleRecording() {
+        resumeWanted = false
+        resumeAfterForeground = false
         if isRecording {
             stopRecording()
         } else {
@@ -457,8 +470,11 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
 
     private func startRecording() {
         guard cameraInfo.width > 0 else { return }
-        if let free = RecordingStore.freeGigabytes(), free < 3.0 {
-            show(String(format: "Only %.1f GB of storage is free. 4K 60 uses about 0.4 GB per minute.", free))
+        if let free = RecordingStore.freeGigabytes() {
+            let minutes = Int(max(free - AppModel.storageStopGigabytes, 0) / recordingGigabytesPerMinute)
+            if minutes < 90 {
+                show(String(format: "Storage for only about %ld minutes of video (%.0f GB free). A whole match needs about 90 minutes.", minutes, free))
+            }
         }
         let url = RecordingStore.newFileURL()
         let queue = camera.captureQueue
@@ -480,6 +496,8 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
                             self.backupText = backupStarted != nil ? "Recording the wide backup" : "The backup could not start."
                         }
                         self.isRecording = true
+                        self.stallHandled = false
+                        self.lowSpaceWarned = false
                         self.recordingSeconds = 0
                         self.startClock()
                         self.pushTrackingConfig()
@@ -609,7 +627,111 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
     private func startClock() {
         clock?.invalidate()
         clock = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.recordingSeconds += 1
+            self?.clockTick()
+        }
+    }
+
+    private func clockTick() {
+        recordingSeconds += 1
+        if recordingSeconds % 2 == 0 {
+            checkFramesArrive()
+        }
+        if recordingSeconds % 30 == 0 {
+            checkStorage()
+        }
+    }
+
+    // MARK: - Carrying on after an interruption
+
+    /// While recording, pictures must keep coming. If they stop for a few seconds
+    /// (the camera was taken away or crashed), close the file and restart the camera.
+    private func checkFramesArrive() {
+        camera.captureQueue.async {
+            let gap = ProcessInfo.processInfo.systemUptime - self.lastFrameUptime
+            guard gap > 4.0 else { return }
+            DispatchQueue.main.async {
+                self.cameraStalled()
+            }
+        }
+    }
+
+    private func cameraStalled() {
+        guard isRecording, !stallHandled else { return }
+        stallHandled = true
+        if settings.autoResume {
+            show("The camera stopped sending pictures. The recording so far is saved. Restarting the camera; recording carries on in a new file.")
+            armResume()
+        } else {
+            show("The camera stopped sending pictures. The recording so far is saved. Restarting the camera.")
+        }
+        stopRecording()
+        camera.restart()
+    }
+
+    /// Starts a new recording with the next picture the camera sends.
+    private func armResume() {
+        guard settings.autoResume else { return }
+        resumeWanted = true
+        resumeDeadline = Date().addingTimeInterval(120)
+        camera.captureQueue.async {
+            self.resumeWhenFramesReturn = true
+        }
+    }
+
+    private func resumeRecordingIfWanted() {
+        guard resumeWanted, settings.autoResume else { return }
+        guard Date() < resumeDeadline else {
+            resumeWanted = false
+            show("Recording could not carry on by itself. Tap the record button to start again.")
+            return
+        }
+        if isRecording {
+            // The old file is still being closed: try again with a later picture.
+            camera.captureQueue.asyncAfter(deadline: .now() + 0.5) {
+                self.resumeWhenFramesReturn = true
+            }
+            return
+        }
+        resumeWanted = false
+        startRecording()
+        show("Recording again (in a new file).")
+    }
+
+    // MARK: - Storage
+
+    /// Below this much free storage a recording is closed, so the file is never cut off.
+    static let storageStopGigabytes = 1.5
+
+    /// Roughly how much storage one minute of recording takes.
+    private var recordingGigabytesPerMinute: Double {
+        let pixels = Double(max(cameraInfo.width, 1920) * max(cameraInfo.height, 1080))
+        let rate = Double(max(cameraInfo.fps, 30))
+        var perMinute = 0.4 * pixels * rate / (3840.0 * 2160.0 * 60.0)
+        if settings.codec == .h264 {
+            perMinute *= 1.5
+        }
+        if cameraInfo.backupActive && settings.backupRecording {
+            perMinute += 0.075
+        }
+        return max(perMinute, 0.05)
+    }
+
+    private func checkStorage() {
+        guard isRecording, let free = RecordingStore.freeGigabytes() else { return }
+        if free < AppModel.storageStopGigabytes {
+            resumeWanted = false
+            show("The phone's storage is almost full, so the recording was stopped and saved.")
+            stopRecording()
+        } else if free < 4.0 && backupURL != nil {
+            backupURL = nil
+            stopBackup(reason: "Backup stopped because the storage is almost full. The part so far is saved.")
+            show("Storage is running low, so the wide backup was stopped. The main recording continues.")
+        } else if !lowSpaceWarned {
+            let minutes = Int((free - AppModel.storageStopGigabytes) / recordingGigabytesPerMinute)
+            if minutes < 15 {
+                lowSpaceWarned = true
+                show("Storage left for about \(minutes) more minutes of video.")
+            }
         }
     }
 
@@ -723,6 +845,11 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
     private func refreshScoreOverlay() {
         scoreOverlay.update(score: score, clock: recordingTimeText,
                             width: cameraInfo.width, height: cameraInfo.height)
+    }
+
+    private func refreshWatermark() {
+        watermarkOverlay.update(text: settings.watermarkText, enabled: settings.watermarkEnabled,
+                                width: cameraInfo.width, height: cameraInfo.height)
     }
 
     func addPoints(home: Bool, _ points: Int) {
@@ -1119,9 +1246,17 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
     // MARK: - Frames (capture queue)
 
     func cameraEngine(_ engine: CameraEngine, didOutputVideo sampleBuffer: CMSampleBuffer) {
-        // The scoreboard goes into the frame first, so the recording and the stream both show it.
+        lastFrameUptime = ProcessInfo.processInfo.systemUptime
+        if resumeWhenFramesReturn {
+            resumeWhenFramesReturn = false
+            DispatchQueue.main.async {
+                self.resumeRecordingIfWanted()
+            }
+        }
+        // The scoreboard and the watermark go into the frame first, so the recording and the stream both show them.
         if let frame = CMSampleBufferGetImageBuffer(sampleBuffer) {
             scoreOverlay.draw(on: frame)
+            watermarkOverlay.draw(on: frame)
         }
         recorder.appendVideo(sampleBuffer)
         if streamWantsFrames {
@@ -1190,9 +1325,19 @@ final class AppModel: ObservableObject, CameraEngineDelegate {
     private func enteredBackground() {
         // iOS stops the camera when the app is not on screen, so close the file properly.
         if isRecording {
+            resumeAfterForeground = settings.autoResume
             stopRecording()
         }
         mount.stopMotion()
+    }
+
+    private func cameToForeground() {
+        resumeCamera()
+        if resumeAfterForeground {
+            resumeAfterForeground = false
+            armResume()
+            show("Welcome back. Recording carries on in a new file as soon as the camera is running.")
+        }
     }
 
     private func updateHeat() {
