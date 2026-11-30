@@ -95,6 +95,9 @@ struct AppSettings: Codable, Equatable {
     var codec = RecordingCodec.hevc
     var saveToPhotos = true
     var stabilisation = false
+    var watermarkEnabled = true       // club name badge in the bottom-right corner of the video
+    var watermarkText = "RMB RUGBY"
+    var autoResume = true             // carry on recording in a new file after an interruption
 
     // Tracking
     var showOverlay = true
