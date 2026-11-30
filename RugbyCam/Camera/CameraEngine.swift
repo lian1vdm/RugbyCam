@@ -212,6 +212,16 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
+    /// Stops and starts the camera again, for example after it stopped sending pictures.
+    func restart() {
+        sessionQueue.async {
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+            self.session.startRunning()
+        }
+    }
+
     func stop() {
         sessionQueue.async {
             if self.session.isRunning {
